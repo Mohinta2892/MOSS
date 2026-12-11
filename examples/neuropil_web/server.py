@@ -87,8 +87,8 @@ def provider_draft(raw, probs, labels):
         "Review this fly larval EM tile for neuropil. Left is raw EM, right is the same "
         "tile with predicted neuropil in green and reviewed background in orange. "
         "Look for cortex, cell bodies, gaps and boundary leaks. Abstain when context is "
-        "insufficient. Return JSON only: {\u0022reason\u0022:\u0022short observation\u0022,"
-        "\u0022strokes\u0022:[{\u0022label\u0022:\u0022neuropil or background\u0022,\u0022points\u0022:[[x,y], ...]}]}. "
+        'insufficient. Return JSON only: {"reason":"short observation",'
+        '"strokes":[{"label":"neuropil or background","points":[[x,y], ...]}]}. '
         f"Use integer coordinates in ONE {width} by {height} panel, origin top left. "
         "At most 12 polylines of at most 32 points. Empty strokes means abstain."
     )
