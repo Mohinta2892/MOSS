@@ -97,10 +97,6 @@ class TrainingWizard(QMainWindow):
 
         nav_layout.addStretch()
 
-        self.skip_btn = QPushButton("Skip")
-        self.skip_btn.clicked.connect(self._skip_step)
-        nav_layout.addWidget(self.skip_btn)
-
         self.next_btn = QPushButton("Next")
         self.next_btn.clicked.connect(self._go_next)
         pad_v = scaled(8)
@@ -310,6 +306,9 @@ class TrainingWizard(QMainWindow):
         self.training_page.training_complete.connect(self._on_training_complete)
         self.training_page.training_started.connect(self._on_training_started)
         self.training_page.training_stopped.connect(self._on_training_stopped)
+        self.training_page.export_requested.connect(lambda: self._go_to_page(self.STEP_EXPORT))
+        self.export_page.edit_result_requested.connect(self._edit_saved_result)
+        self.export_page.busy_changed.connect(self._on_segmentation_busy_changed)
 
         # Segmentation page signals
         self.segmentation_page.segmentation_complete.connect(self._on_segmentation_complete)
@@ -318,7 +317,6 @@ class TrainingWizard(QMainWindow):
     def _on_segmentation_busy_changed(self, busy: bool):
         """Handle segmentation busy state change."""
         self.next_btn.setEnabled(not busy)
-        self.skip_btn.setEnabled(not busy)
         self.back_btn.setEnabled(not busy)
 
     def _on_segmentation_complete(self, output_path: str):
@@ -358,7 +356,9 @@ class TrainingWizard(QMainWindow):
         """Handle step list click."""
         # Allow going to any visited page or current/previous pages
         current = self.stack.currentIndex()
-        if row <= current or row in self.visited_pages:
+        if self.export_page.worker is not None:
+            return
+        if row <= current or row in self.visited_pages or self.home_page.project_dir:
             print(f"Navigating to page {row} ({self.STEP_NAMES[row]})")
             self.stack.setCurrentIndex(row)
             self._update_ui()
@@ -390,18 +390,14 @@ class TrainingWizard(QMainWindow):
             self.stack.setCurrentIndex(current + 1)
             self._update_ui()
 
-    def _skip_step(self):
-        """Skip current step."""
-        current = self.stack.currentIndex()
-        if current < self.STEP_EXPORT:
-            self.stack.setCurrentIndex(current + 1)
-            self._update_ui()
-
     def _on_stack_page_changed(self, index: int):
         """React to tab changes: turn off the Training tab's live predictions when we
         leave it, and refresh the Segmentation tab's subproject list when we enter it."""
         if index != self.STEP_TRAINING:
             try:
+                if self.training_page.save_current_slice() is False:
+                    self.stack.setCurrentIndex(self.STEP_TRAINING)
+                    return
                 self.training_page.disable_live_predictions()
             except Exception as e:
                 print(f"[Wizard] Could not disable live predictions on tab change: {e}")
@@ -413,6 +409,12 @@ class TrainingWizard(QMainWindow):
                 self.segmentation_page.refresh_subprojects()
             except Exception as e:
                 print(f"[Wizard] Could not refresh subprojects on tab change: {e}")
+        if index == self.STEP_EXPORT:
+            self.export_page.set_working_dir(self.training_page._get_working_dir())
+
+    def _edit_saved_result(self):
+        self._go_to_page(self.STEP_TRAINING)
+        self.training_page.edit_saved_result()
 
     def _update_ui(self):
         """Update UI based on current step."""
@@ -443,7 +445,7 @@ class TrainingWizard(QMainWindow):
                 item.setText(f"● {self.STEP_NAMES[i]}")
                 item.setFlags(item.flags() | Qt.ItemFlag.ItemIsEnabled)
                 item.setForeground(QBrush(QColor(255, 255, 255)))  # White
-            elif i in self.visited_pages:
+            elif i in self.visited_pages or self.home_page.project_dir:
                 # Previously visited future step - clickable
                 item.setText(f"◆ {self.STEP_NAMES[i]}")
                 item.setFlags(item.flags() | Qt.ItemFlag.ItemIsEnabled)
@@ -461,12 +463,7 @@ class TrainingWizard(QMainWindow):
         self.back_btn.setEnabled(current > 0)
 
         # Update next/skip buttons
-        if current == self.STEP_EXPORT:
-            self.next_btn.setVisible(False)
-            self.skip_btn.setVisible(False)
-        else:
-            self.next_btn.setVisible(True)
-            self.skip_btn.setVisible(current > self.STEP_HOME)
+        self.next_btn.setVisible(current != self.STEP_EXPORT)
 
         # Show subproject panel only on Ground Truth page
         if hasattr(self, 'subproject_panel'):
@@ -479,7 +476,7 @@ class TrainingWizard(QMainWindow):
         if current == self.STEP_HOME:
             self.next_btn.setText("Start Workflow")
         elif current == self.STEP_TRAINING:
-            self.next_btn.setText("Proceed to Segmentation")
+            self.next_btn.setText("Go to Segmentation")
         elif current == self.STEP_SEGMENTATION:
             self.next_btn.setText("Export")
         else:
@@ -1004,6 +1001,7 @@ class TrainingWizard(QMainWindow):
         launcher's closeEvent — without this the training/predict QThreads keep
         the process alive after the window is closed.
         """
+        self.export_page.cleanup()
         # Stop the training/prediction workers owned by the training page.
         try:
             if self.training_page:

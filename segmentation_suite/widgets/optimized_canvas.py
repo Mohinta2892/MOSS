@@ -36,6 +36,7 @@ class OptimizedCanvas(PaintCanvas):
     suggestion_accepted = pyqtSignal()
     # Signal emitted when brush size changes (for updating UI slider)
     brush_size_changed = pyqtSignal(int)
+    fill_rejected = pyqtSignal()
     # 3D mode signals
     save_3d_requested = pyqtSignal()
     cancel_3d_requested = pyqtSignal()
@@ -104,7 +105,7 @@ class OptimizedCanvas(PaintCanvas):
         self._3d_button_rects = {}  # Stores button rectangles for 3D mode
 
         # === Async loading state ===
-        # LRU cache for tiles keyed by (slice_idx, x1, y1, x2, y2, level)
+        # LRU cache keys include the source so prefetched tiles cannot cross views.
         self._tile_lru_cache = OrderedDict()
         self._tile_cache_max_size = 10  # Keep up to 10 tiles in memory
 
@@ -123,6 +124,10 @@ class OptimizedCanvas(PaintCanvas):
 
     def set_zarr_source(self, zarr_source, slice_index: int):
         """Set zarr pyramid source and slice index."""
+        if self._zarr_source is not zarr_source:
+            self._tile_lru_cache.clear()
+            self._crop_locked = False
+            self.clear_paint_bounds()
         self._zarr_source = zarr_source
         self._zarr_slice_idx = slice_index
         self._image_height = zarr_source.height
@@ -162,27 +167,30 @@ class OptimizedCanvas(PaintCanvas):
 
         # Prefetch slices: current-1, current+1, current-2, current+2
         prefetch_offsets = [-1, 1, -2, 2]
+        source = self._zarr_source
         for offset in prefetch_offsets:
             slice_idx = current_slice + offset
-            if 0 <= slice_idx < self._zarr_source.num_slices:
-                cache_key = (slice_idx, x1, y1, x2, y2, level)
+            if 0 <= slice_idx < source.num_slices:
+                cache_key = (source, slice_idx, x1, y1, x2, y2, level)
                 if cache_key not in self._tile_lru_cache:
                     # Submit prefetch job
                     _tile_executor.submit(
                         self._load_tile_for_cache,
-                        slice_idx, y1, y2, x1, x2, level
+                        source, slice_idx, y1, y2, x1, x2, level
                     )
 
-    def _load_tile_for_cache(self, slice_idx: int, y1: int, y2: int, x1: int, x2: int, level: int):
+    def _load_tile_for_cache(self, source, slice_idx: int, y1: int, y2: int, x1: int, x2: int, level: int):
         """Load a tile and store in LRU cache (runs in background thread)."""
-        if self._zarr_source is None:
+        if self._zarr_source is not source:
             return
 
         try:
-            tile, downsample = self._zarr_source.get_tile_native(
+            tile, downsample = source.get_tile_native(
                 slice_idx, y1, y2, x1, x2, pyramid_level=level
             )
-            cache_key = (slice_idx, x1, y1, x2, y2, level)
+            if self._zarr_source is not source:
+                return
+            cache_key = (source, slice_idx, x1, y1, x2, y2, level)
 
             # Store in cache (thread-safe for OrderedDict in CPython due to GIL)
             self._tile_lru_cache[cache_key] = (tile.copy(), downsample)
@@ -196,7 +204,7 @@ class OptimizedCanvas(PaintCanvas):
 
     def _get_cached_tile(self, slice_idx: int, x1: int, y1: int, x2: int, y2: int, level: int):
         """Get tile from LRU cache if available, moving to end (most recent)."""
-        cache_key = (slice_idx, x1, y1, x2, y2, level)
+        cache_key = (self._zarr_source, slice_idx, x1, y1, x2, y2, level)
         if cache_key in self._tile_lru_cache:
             # Move to end (most recently used)
             self._tile_lru_cache.move_to_end(cache_key)
@@ -273,8 +281,12 @@ class OptimizedCanvas(PaintCanvas):
 
     def set_mask(self, mask: np.ndarray):
         """Set the segmentation mask."""
-        super().set_mask(mask)
         self._cache_valid = False
+        if mask is None:
+            self.mask = None
+            self.update()
+        else:
+            super().set_mask(mask)
 
     def set_suggestion(self, suggestion: np.ndarray):
         """Set the AI suggestion mask."""
@@ -355,6 +367,20 @@ class OptimizedCanvas(PaintCanvas):
     def get_crop_bounds(self):
         """Get current crop preview bounds (x, y, w, h) in image coordinates."""
         return self._crop_preview_bounds
+
+    def focus_crop(self, bounds):
+        """Frame and lock the proposed training crop while the user paints."""
+        x, y, crop_w, crop_h = bounds
+        h, w = self._get_image_dimensions()
+        self.zoom_level = 0.8 * min(self.width() / crop_w, self.height() / crop_h, 3)
+        self.offset = QPoint(int((w / 2 - x - crop_w / 2) * self.zoom_level),
+                             int((h / 2 - y - crop_h / 2) * self.zoom_level))
+        self._crop_preview_bounds = bounds
+        self._crop_preview_visible = True
+        self._crop_locked = True
+        self._cache_valid = False
+        self.update()
+        self.viewport_changed.emit()
 
     def _crop_handle_center(self):
         """Screen-space (x, y) of the drag/lock handle at the crop box's top-right,
@@ -555,7 +581,7 @@ class OptimizedCanvas(PaintCanvas):
     # ==========================================================================
 
     def fill_at(self, pos: QPoint):
-        """Flood fill at the given position."""
+        """Flood fill a closed outline and report whether the mask changed."""
         h, w = self._get_image_dimensions()
         if h is None or self.mask is None:
             return
@@ -605,10 +631,15 @@ class OptimizedCanvas(PaintCanvas):
 
         # Fill all pixels with this label
         fill_mask = (labeled == clicked_label)
+        if fill_value and (fill_mask[0].any() or fill_mask[-1].any()
+                           or fill_mask[:, 0].any() or fill_mask[:, -1].any()):
+            self.fill_rejected.emit()
+            return False
         self.mask[fill_mask] = fill_value
         self._cache_valid = False
 
         self.update()
+        return True
 
     def draw_at(self, pos: QPoint):
         """Draw on the mask - viewport rendering handles display."""
@@ -747,12 +778,13 @@ class OptimizedCanvas(PaintCanvas):
         if event.button() == Qt.MouseButton.LeftButton and (self.current_tool == 'fill' or self._f_key_held):
             self._ensure_mask_exists()
             if self.mask is not None:
-                # Fill affects whole mask potentially — snapshot full mask for undo
+                undo = self.mask.copy()
+                if not self.fill_at(event.pos()):
+                    return
                 h, w = self.mask.shape
                 self._edit_bounds = [0, h, 0, w]
-                self._undo_region = self.mask.copy()
+                self._undo_region = undo
                 self._undo_bounds = [0, h, 0, w]
-                self.fill_at(event.pos())
                 self.emit_edit()
             return
 
@@ -904,7 +936,7 @@ class OptimizedCanvas(PaintCanvas):
             # Shift+scroll = change brush size
             delta = event.angleDelta().y()
             if delta > 0:
-                new_size = min(100, self.brush_size + 2)
+                new_size = min(200, self.brush_size + 2)
             else:
                 new_size = max(1, self.brush_size - 2)
 
@@ -1154,7 +1186,7 @@ class OptimizedCanvas(PaintCanvas):
                         self._zarr_slice_idx, y1, y2, x1, x2, pyramid_level=level
                     )
                     # Store in LRU cache
-                    cache_key = (self._zarr_slice_idx, x1, y1, x2, y2, level)
+                    cache_key = (self._zarr_source, self._zarr_slice_idx, x1, y1, x2, y2, level)
                     self._tile_lru_cache[cache_key] = (tile.copy(), downsample)
                     while len(self._tile_lru_cache) > self._tile_cache_max_size:
                         self._tile_lru_cache.popitem(last=False)

@@ -1,0 +1,16 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>MOSS · Neuropil editor</title><link rel="stylesheet" href="/style.css"><script defer src="/vendor/tf.min.js"></script><script defer src="/model.js"></script><script defer src="/app.js"></script></head>
+<body><header><b>MOSS</b><span>Neuropil editor</span><small id="backend">Connecting…</small></header>
+<main><section class="viewer"><div class="controls">
+<label>Plane <select id="plane"><option>XY</option><option>XZ</option><option>YZ</option></select></label>
+<label>Slice <input id="section" type="number" min="0"></label><label>Column <input id="col" type="number" min="0"></label><label>Row <input id="row" type="number" min="0"></label><button id="go">Open tile</button>
+</div><div class="stage"><canvas id="canvas" width="128" height="128" aria-label="EM tile annotation canvas"></canvas></div>
+<div class="caption"><span id="location"></span><label>Overlay <select id="layer"><option value="prediction">Prediction</option><option value="entropy">Uncertainty</option><option value="labels">Labels only</option><option value="raw">Raw EM</option></select></label></div></section>
+<aside><h1>Annotate neuropil</h1><p>Paint examples of both classes. Unpainted pixels are excluded from training.</p>
+<fieldset id="tools"><legend>Brush</legend><label><input type="radio" name="tool" value="1" checked> Neuropil</label><label><input type="radio" name="tool" value="2"> Background</label><label><input type="radio" name="tool" value="0"> Erase label</label></fieldset>
+<label>Radius <input id="radius" type="range" min="1" max="15" value="3"> <output id="rad">3 px</output></label>
+<h2>Model</h2><button class="primary" id="train">Train on painted pixels</button><button id="suggest">Find uncertain tile</button>
+<h2>Review a correction</h2><label>Method <select id="method"><option value="gaps">Gap fill · server</option><option value="python">Gap fill · browser Python</option></select></label>
+<button id="propose">Preview correction</button><div id="draftControls" hidden><button id="accept">Apply draft</button><button id="reject">Discard</button></div><p id="review"></p>
+<h2>Session</h2><button id="save">Download session</button><button id="load">Restore session…</button><input type="file" accept=".json" id="file" hidden><p id="status" role="status">Opening volume…</p>
+</aside></main><footer id="source"></footer></body></html>

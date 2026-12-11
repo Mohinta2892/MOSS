@@ -26,7 +26,7 @@ class ViewportPredictWorker(QThread):
     """
 
     # Signals
-    prediction_ready = pyqtSignal(np.ndarray, tuple, int)  # prediction, viewport_bounds, slice_index
+    prediction_ready = pyqtSignal(np.ndarray, tuple, int, int)  # prediction, bounds, slice, view generation
 
     # Only reload model every N seconds (avoids conflicts with training)
     # Reduced to 5 seconds for more responsive live predictions during training
@@ -292,7 +292,7 @@ class ViewportPredictWorker(QThread):
             return False
 
     def request_prediction(self, image: np.ndarray, viewport_bounds: tuple, slice_index: int = -1,
-                           total_slices: int = 0):
+                           total_slices: int = 0, view_generation: int = 0):
         """
         Queue a prediction request. Replaces any pending request.
 
@@ -303,7 +303,7 @@ class ViewportPredictWorker(QThread):
             total_slices: Total number of slices in the stack (for z-coord normalization)
         """
         self.mutex.lock()
-        self.pending_request = (image, viewport_bounds, slice_index, total_slices)
+        self.pending_request = (image, viewport_bounds, slice_index, total_slices, view_generation)
         self.mutex.unlock()
 
     def is_25d(self) -> bool:
@@ -450,7 +450,7 @@ class ViewportPredictWorker(QThread):
                 if self.model is None:
                     continue
 
-            image, bounds, slice_idx, total_sl = request
+            image, bounds, slice_idx, total_sl, view_generation = request
 
             try:
                 # Image is pre-cropped to viewport+padding by the caller.
@@ -466,7 +466,7 @@ class ViewportPredictWorker(QThread):
                     continue
 
                 # Emit result with bounds for placement
-                self.prediction_ready.emit(prediction, bounds, slice_idx)
+                self.prediction_ready.emit(prediction, bounds, slice_idx, view_generation)
 
             except Exception as e:
                 # Silently skip failed predictions

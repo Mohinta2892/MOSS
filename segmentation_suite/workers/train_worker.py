@@ -8,6 +8,8 @@ Adapted from train_unet.py
 import os
 import re
 import random
+from pathlib import Path
+from tempfile import NamedTemporaryFile
 import numpy as np
 from tqdm import tqdm
 from skimage import io
@@ -16,6 +18,18 @@ import torch.nn as nn
 import torch.optim as optim
 from torch.utils.data import Dataset, DataLoader
 from PyQt6.QtCore import QThread, pyqtSignal
+
+
+def save_checkpoint_atomically(checkpoint_path, state):
+    """Keep the previous checkpoint readable until the complete replacement is on disk."""
+    destination = Path(checkpoint_path)
+    with NamedTemporaryFile(dir=destination.parent, prefix='checkpoint-', suffix='.pth', delete=False) as temporary:
+        staging = Path(temporary.name)
+    try:
+        torch.save(state, staging)
+        os.replace(staging, destination)
+    finally:
+        staging.unlink(missing_ok=True)
 
 
 class DiceLoss(nn.Module):
@@ -637,6 +651,7 @@ class TrainWorker(QThread):
         self.config = config
         self.should_stop = False
         self.is_paused = False
+        self.checkpoint_saved = False
         self._reload_requested = False
         self._train_ds = None
 
@@ -1137,6 +1152,11 @@ class TrainWorker(QThread):
             print("="*60 + "\n")
 
             self.log.emit(f"Training {architecture} with {loss_type} loss")
+            if start_epoch >= num_epochs:
+                message = f"Checkpoint already reached epoch {start_epoch}. Increase the epoch target to continue training."
+                self.log.emit(message)
+                self.finished.emit(False, message)
+                return
 
             # Training loop
             for epoch in range(start_epoch, num_epochs):
@@ -1147,6 +1167,8 @@ class TrainWorker(QThread):
                 # Handle pause
                 while self.is_paused and not self.should_stop:
                     self.msleep(100)
+                if self.should_stop:
+                    break
 
                 model.train()
 
@@ -1167,7 +1189,6 @@ class TrainWorker(QThread):
                 epoch_start_time = time.time()
 
                 for batch in train_loader:
-                    batch_count += 1
                     if self.should_stop:
                         break
 
@@ -1211,6 +1232,7 @@ class TrainWorker(QThread):
 
                     batch_loss = loss.item()
                     train_loss += batch_loss
+                    batch_count += 1
 
                     # Emit loss for live plot (every batch)
                     self._global_batch_count += 1
@@ -1225,7 +1247,22 @@ class TrainWorker(QThread):
                     if device.type == 'mps':
                         torch.mps.synchronize()
 
-                avg_train = train_loss / len(train_loader)
+                if not batch_count:
+                    break
+                avg_train = train_loss / batch_count
+                epoch_complete = batch_count == total_batches
+
+                save_checkpoint_atomically(checkpoint_path, {
+                    "epoch": epoch if epoch_complete else epoch - 1,
+                    "model_state": model.state_dict(),
+                    "optimizer_state": optimizer.state_dict(),
+                    "tile_size": tile_size,
+                })
+                self.checkpoint_saved = True
+                self.model_updated.emit(checkpoint_path)
+                if not epoch_complete:
+                    self.log.emit(f"Saved checkpoint after {batch_count} batches in the interrupted epoch.")
+                    break
 
                 # Validation
                 val_loss = 0.0
@@ -1247,17 +1284,6 @@ class TrainWorker(QThread):
 
                 # Emit progress to UI
                 self.progress.emit(epoch + 1, num_epochs, avg_train, val_loss)
-
-                # Save checkpoint
-                torch.save({
-                    "epoch": epoch,
-                    "model_state": model.state_dict(),
-                    "optimizer_state": optimizer.state_dict(),
-                    "tile_size": tile_size,
-                }, checkpoint_path)
-
-                # Notify that model was updated
-                self.model_updated.emit(checkpoint_path)
 
                 # Export weights for multi-user sync at configured intervals
                 if self.weights_export_interval > 0:
@@ -1284,8 +1310,13 @@ class TrainWorker(QThread):
             if val_loader:
                 del val_loader
 
-            self.log.emit(f"Training complete. Model saved to {checkpoint_path}")
-            self.finished.emit(True, checkpoint_path)
+            if self.checkpoint_saved:
+                self.log.emit(f"Checkpoint saved to {checkpoint_path}")
+                self.finished.emit(True, checkpoint_path)
+            else:
+                message = "No training batches completed. No new checkpoint was saved."
+                self.log.emit(message)
+                self.finished.emit(False, message)
 
         except Exception as e:
             self.log.emit(f"Training error: {e}")

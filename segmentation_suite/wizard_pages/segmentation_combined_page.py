@@ -671,8 +671,8 @@ class SegmentationCombinedPage(QWidget):
         method_layout.addWidget(self.moss_radio)
 
         moss_desc = QLabel(
-            "   Uses your trained MOSS model with multi-view consensus.\n"
-            "   Best for: General-purpose segmentation, trained on your annotations."
+            "   Predict with a saved MOSS checkpoint and combine the selected views.\n"
+            "   Train or fine-tune in Ground Truth. Save the result in Export."
         )
         moss_desc.setStyleSheet("color: #888888; margin-left: 20px;")
         method_layout.addWidget(moss_desc)
@@ -746,7 +746,7 @@ class SegmentationCombinedPage(QWidget):
         btn_layout = QHBoxLayout()
         btn_layout.addStretch()
 
-        self.run_btn = QPushButton("Run Segmentation")
+        self.run_btn = QPushButton("Run Inference")
         self.run_btn.setStyleSheet("""
             QPushButton {
                 background-color: #2E7D32;
@@ -1995,6 +1995,8 @@ class SegmentationCombinedPage(QWidget):
             architecture = 'unet_deep_dice_dwarf25d_v2'
         elif 'unet_deep_dice_sam2' in checkpoint_lower:
             architecture = 'unet_deep_dice_sam2'
+        elif 'unet_deep_dice_v2' in checkpoint_lower:
+            architecture = 'unet_deep_dice_v2'
         elif 'unet_deep_dice' in checkpoint_lower:
             architecture = 'unet_deep_dice'
         elif 'unet_affinities' in checkpoint_lower:

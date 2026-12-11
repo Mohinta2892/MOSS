@@ -4,6 +4,7 @@ Launcher Window for MOSS - Segmentation Suite
 Single-window application with welcome page and training wizard.
 """
 
+import argparse
 import sys
 import os
 from pathlib import Path
@@ -73,13 +74,12 @@ def _show_terms_dialog(app: QApplication) -> bool:
     terms_text.setOpenExternalLinks(True)
     terms_text.setHtml("""
     <p style="font-size: 13px; line-height: 1.6; color: white;">
-    <b>MOSS</b> was developed by the <b>Kornfeld Lab</b> with coding
-    assistance from <b>Claude</b> (Anthropic). Please keep this in mind
-    when using the software.
+    <b>MOSS</b> was originally developed by the <b>Kornfeld Lab</b>, with contributions
+    from <b>Nelson Medina</b> and coding assistance from <b>Claude</b> (Anthropic).
     </p>
     <p style="font-size: 13px; line-height: 1.6; color: white;">
-    Not all features have been fully tested. If you encounter any issues,
-    please report them.
+    <b>Samia Mohinta</b> at the <b>Cardona Lab</b> adapted this version to improve
+    multi-view annotation and training, active learning, checkpoint saving, and mask export.
     </p>
     """)
     terms_text.setStyleSheet("""
@@ -224,7 +224,7 @@ class WelcomePage(QWidget):
         right_layout.setSpacing(scaled(15))
 
         # Description title
-        self.desc_title = QLabel("Interactive Segmentation Training")
+        self.desc_title = QLabel("Annotate, Segment, and Export")
         self.desc_title.setFont(scaled_font(16, QFont.Weight.Bold))
         self.desc_title.setStyleSheet("color: white; background: transparent; border: none;")
         self.desc_title.setWordWrap(True)
@@ -232,15 +232,9 @@ class WelcomePage(QWidget):
 
         # Description text
         self.desc_text = QLabel(
-            "Train deep learning models for image segmentation with an "
-            "interactive painting interface. Paint annotations, train in "
-            "real-time, and watch predictions improve as you work.\n\n"
-            "Features:\n"
-            "  - Paint-based annotation tools\n"
-            "  - Real-time model training\n"
-            "  - Live prediction overlay\n"
-            "  - Multi-user collaborative training\n"
-            "  - Support for 2D and 2.5D models"
+            "Annotate in XY, XZ, or YZ and fine-tune one model. Use suggested crops "
+            "to review regions where the views disagree.\n\n"
+            "Run a saved checkpoint, correct the result, and save TIFF and Precomputed masks."
         )
         self.desc_text.setFont(scaled_font(11))
         self.desc_text.setStyleSheet("color: #aaaaaa; background: transparent; border: none;")
@@ -254,7 +248,8 @@ class WelcomePage(QWidget):
         main_layout.addStretch()
 
         # Footer
-        self.footer_label = QLabel("v1.1.0")
+        self.footer_label = QLabel("v1.1.0 • Kornfeld Lab • Adapted by Samia Mohinta, Cardona Lab")
+        self.footer_label.setWordWrap(True)
         self.footer_label.setFont(scaled_font(9))
         self.footer_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.footer_label.setStyleSheet("color: #555555; background: transparent; border: none;")
@@ -352,7 +347,7 @@ class MainWindow(QMainWindow):
         # Use QTimer to allow UI to update before heavy loading
         QTimer.singleShot(50, self.start_training)
 
-    def start_training(self):
+    def start_training(self, project=None):
         """Transition to the training wizard."""
         try:
             from .training_wizard import TrainingWizard
@@ -373,6 +368,10 @@ class MainWindow(QMainWindow):
 
             # Hide loading overlay
             self._loading_overlay.stop()
+
+            if project is not None:
+                self.training_wizard.home_page._load_project(str(project))
+                self.training_wizard._go_to_page(self.training_wizard.STEP_TRAINING)
 
         except ImportError as e:
             self._loading_overlay.stop()
@@ -426,10 +425,16 @@ def _configure_stdio_utf8():
             pass
 
 
-def main():
+def main(argv=None):
     """Main entry point."""
     _configure_stdio_utf8()
-    app = QApplication(sys.argv)
+    parser = argparse.ArgumentParser(prog='moss')
+    parser.add_argument('--project', type=Path, help='Open this project directly in Ground Truth')
+    args, qt_args = parser.parse_known_args(argv)
+    project = args.project.resolve() if args.project is not None else None
+    if project is not None and not (project / 'project.json').is_file():
+        parser.error(f'No MOSS project.json in {project}')
+    app = QApplication([sys.argv[0], *qt_args])
     app.setStyle("Fusion")
 
     # Set application icon
@@ -465,6 +470,8 @@ def main():
 
     window = MainWindow()
     window.show()
+    if project is not None:
+        QTimer.singleShot(0, lambda: window.start_training(project))
 
     sys.exit(app.exec())
 

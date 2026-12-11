@@ -6,6 +6,7 @@ Keeps ~200 images in memory, loads more when user approaches the edge.
 
 import os
 import queue
+import re
 import threading
 import numpy as np
 from pathlib import Path
@@ -81,6 +82,7 @@ class InteractiveTrainingPage(QWidget):
 
     # Signals
     training_complete = pyqtSignal(str)  # checkpoint_path
+    export_requested = pyqtSignal()
     architecture_changed = pyqtSignal(str)  # architecture id - emitted when user changes architecture
     training_started = pyqtSignal()  # emitted when training starts
     training_stopped = pyqtSignal()  # emitted when training stops
@@ -115,6 +117,17 @@ class InteractiveTrainingPage(QWidget):
         self.zarr_group = None  # Zarr group for raw_data.zarr (legacy, for ZarrCanvas)
         self.zarr_source = None  # ZarrImageSource instance (new approach)
         self.use_zarr = False  # Whether to use Zarr instead of TIFFs
+        self.annotation_view = 'xy'
+        self._annotation_slices = {}
+        self._view_generation = 0
+        self._suggestion_job = None
+        self._suggested_slices = {}
+        self._suggested_crop = None
+        self._result_mask = None
+        self._result_baseline = None
+        self._suggestion_timer = QTimer(self)
+        self._suggestion_timer.setInterval(100)
+        self._suggestion_timer.timeout.connect(self._show_training_crop_suggestion)
 
         # Config from wizard
         self.config = {}
@@ -266,6 +279,7 @@ class InteractiveTrainingPage(QWidget):
 
         # Connect brush size changes from canvas (Shift+scroll) to update slider
         self.canvas.brush_size_changed.connect(self._on_canvas_brush_size_changed)
+        self.canvas.fill_rejected.connect(lambda: self.status_label.setText('Close the outline, then click inside it to fill.'))
 
     def _on_canvas_brush_size_changed(self, size):
         """Update slider when brush size is changed via Shift+scroll."""
@@ -291,7 +305,8 @@ class InteractiveTrainingPage(QWidget):
             return
 
         # Save current slice mask
-        self.save_current_slice()
+        if self.save_current_slice() is False:
+            return
 
         # Save all modified masks to disk
         saved_count = 0
@@ -307,7 +322,8 @@ class InteractiveTrainingPage(QWidget):
         # Save project config
         self._save_project_config()
 
-        self.status_label.setText(f"Project saved! ({saved_count} masks)")
+        message = 'Result edits saved.' if self._result_mask is not None else f'Project saved ({saved_count} masks).'
+        self.status_label.setText(message)
 
     def _open_training_reviewer(self):
         """Open the training data reviewer popup."""
@@ -820,12 +836,13 @@ class InteractiveTrainingPage(QWidget):
         # so the worker knows where to trim
         self.predict_worker.request_prediction(
             image, (x_min_pad, y_min_pad, x_max_pad, y_max_pad), idx,
-            total_slices=len(self.image_files)
+            total_slices=len(self.image_files), view_generation=self._view_generation,
         )
 
-    def _on_prediction_ready(self, prediction: np.ndarray, bounds: tuple, request_slice_idx: int = -1):
+    def _on_prediction_ready(self, prediction: np.ndarray, bounds: tuple, request_slice_idx: int,
+                             view_generation: int):
         """Handle prediction result from worker."""
-        if not self.show_predictions:
+        if not self.show_predictions or view_generation != self._view_generation:
             return
 
         idx = self.current_slice_index
@@ -892,6 +909,21 @@ class InteractiveTrainingPage(QWidget):
         review_btn.clicked.connect(self._open_training_reviewer)
         row1.addWidget(review_btn)
 
+        self.suggest_crop_btn = QPushButton('Suggest Crop')
+        self.suggest_crop_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.suggest_crop_btn.setToolTip('Find an unlabeled crop where segmentation views disagree')
+        self.suggest_crop_btn.clicked.connect(self._suggest_training_crop)
+        row1.addWidget(self.suggest_crop_btn)
+
+        self.view_label = QLabel("View")
+        self.view_combo = QComboBox()
+        self.view_combo.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.view_combo.currentIndexChanged.connect(self._change_annotation_view)
+        self.view_label_action = row1.addWidget(self.view_label)
+        self.view_combo_action = row1.addWidget(self.view_combo)
+        self.view_label_action.setVisible(False)
+        self.view_combo_action.setVisible(False)
+
         row1.addSeparator()
 
         brush_btn = QPushButton("\U0001F58C Brush")  # 🖌️
@@ -929,7 +961,7 @@ class InteractiveTrainingPage(QWidget):
         row1.addWidget(QLabel("  Brush: "))
         self.brush_slider = QSlider(Qt.Orientation.Horizontal)
         self.brush_slider.setMinimum(1)
-        self.brush_slider.setMaximum(100)
+        self.brush_slider.setMaximum(200)
         self.brush_slider.setValue(10)
         self.brush_slider.setMaximumWidth(scaled(120))
         self.brush_slider.setFocusPolicy(Qt.FocusPolicy.NoFocus)
@@ -1118,6 +1150,18 @@ class InteractiveTrainingPage(QWidget):
         self.slice_label.setMinimumWidth(scaled(80))
         layout.addWidget(self.slice_label)
 
+        self.edit_result_btn = QCheckBox('Edit Result')
+        self.edit_result_btn.setToolTip('Edit the saved segmentation for export')
+        self.edit_result_btn.toggled.connect(self.edit_saved_result)
+        layout.addWidget(self.edit_result_btn)
+        self.save_crop_next_btn = QPushButton('Save Crop & Next')
+        self.save_crop_next_btn.setVisible(False)
+        self.save_crop_next_btn.clicked.connect(self._save_crop_and_next)
+        layout.addWidget(self.save_crop_next_btn)
+        export_btn = QPushButton('Export Mask…')
+        export_btn.clicked.connect(self._request_mask_export)
+        layout.addWidget(export_btn)
+
         layout.addStretch()
 
         layout.addSpacing(scaled(10))
@@ -1140,7 +1184,9 @@ class InteractiveTrainingPage(QWidget):
             # Capture 3D mask before leaving if in 3D session
             if self._3d_mode_active:
                 self._capture_current_slice_for_3d()
-            self.save_current_slice()
+            if self.save_current_slice() is False:
+                self.update_slice_label()
+                return
             self.current_slice_index = value
             self._evict_stale_image_cache()
             self._check_and_extend_window()
@@ -1402,26 +1448,18 @@ class InteractiveTrainingPage(QWidget):
             return
 
         idx = self.current_slice_index
-        if idx not in self.masks or self.masks[idx] is None:
-            self.status_label.setText("No mask loaded")
-            return
-
-        # Get the suggestion (prediction)
         suggestion = self.canvas.suggestion
-
-        if suggestion is None:
-            self.status_label.setText("No prediction to accept")
-            return
-
-        # Make sure dimensions match
-        mask_shape = self.masks[idx].shape
+        previous = self.masks.get(idx)
+        if previous is None:
+            previous = np.zeros_like(suggestion)
+        mask_shape = previous.shape
         if suggestion.shape != mask_shape:
             self.status_label.setText(f"Shape mismatch: mask {mask_shape} vs prediction {suggestion.shape}")
             return
 
         # Save full mask for undo (accept-all replaces everything)
-        h, w = self.masks[idx].shape
-        self.undo_stack.append((idx, (0, h, 0, w), self.masks[idx].copy()))
+        h, w = previous.shape
+        self.undo_stack.append((idx, (0, h, 0, w), previous.copy()))
         if len(self.undo_stack) > self.max_undo:
             self.undo_stack.pop(0)
 
@@ -1534,15 +1572,24 @@ class InteractiveTrainingPage(QWidget):
 
         if is_project_change:
             print(f"[Training] Project changed from {old_project_dir} to {new_project_dir}")
+            self.save_current_slice()
+            self._set_result_mode(None)
             # Reset state for new project
             self.image_files = []
             self.image_source = None
             self.current_slice_index = 0
             self._active_subproject = None
+            self._suggested_slices.clear()
+            self._reset_view_cache()
             # Canvas will be updated when new images are loaded via scan_and_load_initial
 
         self.config = config
         self.project_dir = new_project_dir
+        self.annotation_view = 'xy'
+        self._annotation_slices = dict(config.get('annotation_slices', {}))
+        self._annotation_slices.setdefault('xy', config.get('current_slice_index', 0))
+        self._view_generation += 1
+        self._populate_annotation_views()
 
         if self.project_dir:
             # Resolve per-label directories via subproject if active
@@ -1556,27 +1603,18 @@ class InteractiveTrainingPage(QWidget):
 
             if zarr_path.exists() and zarr_path.is_dir():
                 try:
-                    from ..zarr_image_source import ZarrImageSource
-                    self.zarr_source = ZarrImageSource(zarr_path)
-                    self.use_zarr = True
-                    print(f"[Training] Detected Zarr store at {zarr_path}")
-                    print(f"[Training] Using ZarrImageSource for pyramid rendering")
+                    view = config.get('annotation_view', 'xy')
+                    if view != 'xy' and self.view_combo.findData(view) >= 0:
+                        self._set_annotation_source(view, self._annotation_view_path(view))
+                    else:
+                        self._set_annotation_source('xy', zarr_path)
 
-                    # Initialize image list for zarr mode
-                    num_slices = self.zarr_source.num_slices
-                    self._max_image_size = (self.zarr_source.height, self.zarr_source.width)
-                    self.image_files = [Path(f"zarr_slice_{i:05d}") for i in range(num_slices)]
-                    self.image_source = {'type': 'zarr', 'path': str(zarr_path)}
-
-                    # Set window to cover all slices (no windowing needed for zarr)
-                    self.window_start = 0
-                    self.window_end = num_slices
-
-                    # Set initial slice index
-                    saved_index = config.get('current_slice_index', 0)
-                    self.current_slice_index = max(0, min(saved_index, num_slices - 1))
-
-                    print(f"[Training] Initialized {num_slices} zarr slices, starting at slice {self.current_slice_index}")
+                    # Zarr projects bypass scan_and_load_initial, which restores the TIFF project's models.
+                    if not self._active_subproject and not self._architecture_locked:
+                        self._restore_project_architectures(config)
+                        tile_size = config.get('tile_size', 256)
+                        if tile_size in self._crop_size_buttons and tile_size != self._current_crop_size:
+                            self._on_crop_size_btn(tile_size)
 
                     # Warn if zarr lacks pyramid levels
                     if self.zarr_source._missing_pyramids:
@@ -1627,6 +1665,211 @@ class InteractiveTrainingPage(QWidget):
             else:
                 self._pending_images_dir = None
 
+    def _annotation_view_path(self, view):
+        if view == 'xy':
+            return self.project_dir / 'raw_data.zarr'
+        return self.project_dir / 'annotation_views' / f'{view}.zarr'
+
+    def _populate_annotation_views(self):
+        self.view_combo.blockSignals(True)
+        self.view_combo.clear()
+        self.view_combo.addItem('XY (slice Z)', 'xy')
+        if self._annotation_view_path('xy').is_dir():
+            for view, axis in (('xz', 'Y'), ('yz', 'X')):
+                if self._annotation_view_path(view).is_dir():
+                    self.view_combo.addItem(f'{view.upper()} (slice {axis})', view)
+        self.view_combo.blockSignals(False)
+        available = self.view_combo.count() > 1
+        self.view_label_action.setVisible(available)
+        self.view_combo_action.setVisible(available)
+
+    def _set_annotation_source(self, view, path):
+        from ..zarr_image_source import ZarrImageSource
+
+        source = ZarrImageSource(path)
+        self.zarr_source = source
+        self.use_zarr = True
+        self.annotation_view = view
+        self._view_generation += 1
+        self.view_combo.blockSignals(True)
+        self.view_combo.setCurrentIndex(self.view_combo.findData(view))
+        self.view_combo.blockSignals(False)
+        self._max_image_size = (source.height, source.width)
+        self.image_files = [Path(f'zarr_slice_{i:05d}') for i in range(source.num_slices)]
+        self.image_source = {'type': 'zarr', 'path': str(path)}
+        self.window_start, self.window_end = 0, source.num_slices
+        index = self._annotation_slices.get(view, source.num_slices // 2)
+        self.current_slice_index = max(0, min(index, source.num_slices - 1))
+        self._resolve_working_dirs()
+
+    def _change_annotation_view(self):
+        view = self.view_combo.currentData()
+        previous = self.annotation_view
+        if not self.use_zarr or view is None or view == previous:
+            return
+        if self.save_current_slice() is False:
+            self.view_combo.blockSignals(True)
+            self.view_combo.setCurrentIndex(self.view_combo.findData(previous))
+            self.view_combo.blockSignals(False)
+            return
+        self._mask_save_queue.join()
+        self._annotation_slices[previous] = self.current_slice_index
+        try:
+            self._set_annotation_source(view, self._annotation_view_path(view))
+        except (OSError, ValueError) as exc:
+            self.view_combo.blockSignals(True)
+            self.view_combo.setCurrentIndex(self.view_combo.findData(previous))
+            self.view_combo.blockSignals(False)
+            QMessageBox.warning(self, 'View unavailable', str(exc))
+            return
+        self._reset_view_cache()
+        self.load_current_slice()
+        self.canvas.reset_view()
+        self._save_project_config()
+
+    def _reset_view_cache(self):
+        self.images = {}
+        self.masks = {}
+        self._mask_preload_pending = set()
+        self.undo_stack.clear()
+        self._suggested_crop = None
+        self._result_baseline = None
+        self.save_crop_next_btn.setVisible(False)
+        self.canvas.set_suggestion(None)
+
+    def _request_mask_export(self):
+        if self.save_current_slice() is not False:
+            self._mask_save_queue.join()
+            self.export_requested.emit()
+
+    def _set_result_mode(self, result):
+        self._result_mask = result
+        self._result_baseline = None
+        self.edit_result_btn.blockSignals(True)
+        self.edit_result_btn.setChecked(result is not None)
+        self.edit_result_btn.blockSignals(False)
+        if result is not None:
+            self.disable_live_predictions()
+        self.show_pred_check.setEnabled(result is None)
+        self.undo_stack.clear()
+
+    def edit_saved_result(self, checked=True):
+        from ..mask_results import MaskResult
+
+        if self.save_current_slice() is False:
+            self.edit_result_btn.blockSignals(True)
+            self.edit_result_btn.setChecked(self._result_mask is not None)
+            self.edit_result_btn.blockSignals(False)
+            return
+        if checked and (not self.use_zarr or not self.project_dir):
+            self._set_result_mode(None)
+            self.status_label.setText('Open a Zarr project to edit its segmentation result.')
+            return
+        try:
+            result = MaskResult(self.project_dir, self._get_working_dir()) if checked else None
+        except (OSError, ValueError) as exc:
+            self._set_result_mode(None)
+            self.status_label.setText(str(exc))
+            return
+        self._set_result_mode(result)
+        self.load_current_slice()
+
+    def _save_crop_and_next(self):
+        if self.capture_crop_for_training():
+            self._suggest_training_crop()
+
+    def _suggest_training_crop(self):
+        from ..active_learning import suggest_crop
+
+        if not self.use_zarr or self.zarr_source is None:
+            self.status_label.setText('Open a Zarr project to suggest a training crop.')
+            return
+        view = self.annotation_view
+        source = self.zarr_source
+        dimensions = (source.num_slices, source.height, source.width)
+        if view == 'xz':
+            dimensions = (source.height, source.num_slices, source.width)
+        elif view == 'yz':
+            dimensions = (source.width, source.height, source.num_slices)
+
+        visited = self._suggested_slices.setdefault(view, set())
+        excluded = set(visited)
+        excluded.update(index for index, mask in self.masks.items() if mask is not None and mask.any())
+        for path in self.masks_dir.glob('mask_*.tif'):
+            index = path.stem.removeprefix('mask_')
+            if index.isdigit():
+                excluded.add(int(index))
+        for path in self.train_masks_dir.glob('*.tif'):
+            match = re.fullmatch(r'(?:(xz|yz)_)?slice(\d+)_cap\d+', path.stem)
+            if match and (match[1] or 'xy') == view:
+                excluded.add(int(match[2]))
+        excluded = {neighbor for index in excluded for neighbor in range(index - 3, index + 4)}
+        heatmap = self._get_working_dir() / 'heatmap'
+        tile_size = self._current_crop_size
+        future = self._mask_preload_executor.submit(suggest_crop, heatmap, dimensions, view, tile_size, excluded)
+        self._suggestion_job = (future, self._view_generation, tile_size)
+        self.suggest_crop_btn.setEnabled(False)
+        self.status_label.setText('Looking for disagreement in the last segmentation run…')
+        self._suggestion_timer.start()
+
+    def _show_training_crop_suggestion(self):
+        future, generation, tile_size = self._suggestion_job
+        if not future.done():
+            return
+        self._suggestion_timer.stop()
+        self._suggestion_job = None
+        self.suggest_crop_btn.setEnabled(True)
+        if generation != self._view_generation or tile_size != self._current_crop_size:
+            return
+        try:
+            candidate = future.result()
+        except (OSError, ValueError) as exc:
+            self.status_label.setText(str(exc))
+            return
+        if candidate is None:
+            self.status_label.setText('No unlabeled disagreement found. Try another view or run multi-view segmentation again.')
+            return
+        index, bounds, score = candidate
+        if self.save_current_slice() is False:
+            return
+        from ..mask_results import MaskResult
+        try:
+            result = MaskResult(self.project_dir, self._get_working_dir())
+            plane = result.plane(self.annotation_view, index)
+        except (OSError, ValueError) as exc:
+            self.status_label.setText(str(exc))
+            return
+        self._set_result_mode(result)
+        self._suggested_slices[self.annotation_view].add(index)
+        self.current_slice_index = index
+        self.canvas.set_suggestion(None)
+        self.load_current_slice(result_plane=plane)
+        self.canvas.focus_crop(bounds)
+        self._suggested_crop = (self._view_generation, index, bounds)
+        self.save_crop_next_btn.setVisible(True)
+        self.status_label.setText(f'Views disagree on {score:.0%} of this crop. Edit the mask, then choose Save Crop & Next.')
+
+    def _restore_project_architectures(self, config):
+        saved_arch = config.get("architecture", "unet")
+        if saved_arch != self.current_architecture:
+            self.current_architecture = saved_arch
+            idx = self.arch_combo.findText(self._arch_id_to_name.get(saved_arch, saved_arch))
+            if idx >= 0:
+                self.arch_combo.blockSignals(True)
+                self.arch_combo.setCurrentIndex(idx)
+                self.arch_combo.blockSignals(False)
+            self._try_apply_pending_weights()
+
+        saved_pred_arch = config.get("prediction_architecture", saved_arch)
+        if saved_pred_arch != self.prediction_architecture:
+            self.prediction_architecture = saved_pred_arch
+            self._sync_pred_combo()
+            if self.predict_worker:
+                self.predict_worker.set_architecture(saved_pred_arch)
+                checkpoint_path = self._get_prediction_checkpoint_path()
+                if checkpoint_path and checkpoint_path.exists():
+                    self.predict_worker.set_checkpoint(str(checkpoint_path))
+
     def _resolve_working_dirs(self):
         """Resolve masks/train dirs — use subproject path if project has subprojects."""
         if not self.project_dir:
@@ -1670,6 +1913,9 @@ class InteractiveTrainingPage(QWidget):
             self.train_images_dwarf25d_dir = self.project_dir / folders["images_dwarf25d"]
             self.train_masks_dwarf25d_dir = self.project_dir / folders["masks_dwarf25d"]
             self.masks_dir = self.project_dir / 'masks'
+
+        if self.annotation_view != 'xy':
+            self.masks_dir = self.masks_dir / self.annotation_view
 
         self.train_images_dir.mkdir(parents=True, exist_ok=True)
         self.train_masks_dir.mkdir(parents=True, exist_ok=True)
@@ -1925,31 +2171,7 @@ class InteractiveTrainingPage(QWidget):
                 if hasattr(self, 'edits_label'):
                     self.edits_label.setText(f"Edits: {self.edit_count}")
 
-                # Restore training architecture selection
-                saved_arch = config.get("architecture", "unet")
-                if saved_arch != self.current_architecture:
-                    self.current_architecture = saved_arch
-                    # Update combo box (if populated)
-                    if hasattr(self, '_arch_id_to_name') and saved_arch in self._arch_id_to_name:
-                        self.arch_combo.blockSignals(True)
-                        idx = self.arch_combo.findText(self._arch_id_to_name.get(saved_arch, saved_arch))
-                        if idx >= 0:
-                            self.arch_combo.setCurrentIndex(idx)
-                        self.arch_combo.blockSignals(False)
-                    # Check if we have pending weights that can now be applied
-                    self._try_apply_pending_weights()
-
-                # Restore prediction architecture selection
-                saved_pred_arch = config.get("prediction_architecture", saved_arch)
-                if saved_pred_arch != self.prediction_architecture:
-                    self.prediction_architecture = saved_pred_arch
-                    self._sync_pred_combo()
-                    # Update prediction worker
-                    if self.predict_worker:
-                        self.predict_worker.set_architecture(saved_pred_arch)
-                        checkpoint_path = self._get_prediction_checkpoint_path()
-                        if checkpoint_path and checkpoint_path.exists():
-                            self.predict_worker.set_checkpoint(str(checkpoint_path))
+                self._restore_project_architectures(config)
 
                 # Restore user training masks directory if saved (for re-copying if needed)
                 saved_user_masks = config.get("user_training_masks_dir")
@@ -2117,7 +2339,8 @@ class InteractiveTrainingPage(QWidget):
             # Capture 3D mask before leaving if in 3D session
             if self._3d_mode_active:
                 self._capture_current_slice_for_3d()
-            self.save_current_slice()
+            if self.save_current_slice() is False:
+                return
             target_slice = self.current_slice_index - 1
             # Preload target slice's mask NOW (highest priority)
             self._preload_mask_async(target_slice)
@@ -2138,7 +2361,8 @@ class InteractiveTrainingPage(QWidget):
             # Capture 3D mask before leaving if in 3D session
             if self._3d_mode_active:
                 self._capture_current_slice_for_3d()
-            self.save_current_slice()
+            if self.save_current_slice() is False:
+                return
             target_slice = self.current_slice_index + 1
             # Preload target slice's mask NOW (highest priority)
             self._preload_mask_async(target_slice)
@@ -2364,52 +2588,39 @@ class InteractiveTrainingPage(QWidget):
             mask = self.masks[slice_idx]
             if mask is not None and np.any(mask > 0):
                 return
-        with self._mask_preload_lock:
-            if slice_idx in self._mask_preload_pending:
-                return
-            self._mask_preload_pending.add(slice_idx)
-
-        def load_mask():
-            try:
-                mask_path = self.masks_dir / f"mask_{slice_idx:05d}.tif" if self.masks_dir else None
-                if mask_path and mask_path.exists():
-                    mask = np.array(Image.open(mask_path)).astype(np.uint8)
-                    # Store in masks dict (main thread will pick it up)
-                    self.masks[slice_idx] = mask
-                # If no file exists, don't overwrite - keep the zeros placeholder
-            except Exception as e:
-                print(f"[MaskPreload] Error loading mask {slice_idx}: {e}")
-            finally:
-                with self._mask_preload_lock:
-                    self._mask_preload_pending.discard(slice_idx)
-
-        self._mask_preload_executor.submit(load_mask)
+        if self.masks_dir:
+            mask_path = self.masks_dir / f"mask_{slice_idx:05d}.tif"
+            if mask_path.is_file():
+                self._load_mask_async_and_update(slice_idx, mask_path)
 
     def _load_mask_async_and_update(self, slice_idx: int, mask_path):
         """Load mask asynchronously and update canvas when ready."""
+        masks = self.masks
+        pending = self._mask_preload_pending
         with self._mask_preload_lock:
-            if slice_idx in self._mask_preload_pending:
+            if slice_idx in pending:
                 return  # Already loading
-            self._mask_preload_pending.add(slice_idx)
+            pending.add(slice_idx)
 
         def load_and_update():
             try:
                 mask = np.array(Image.open(mask_path)).astype(np.uint8)
-                self.masks[slice_idx] = mask
+                masks[slice_idx] = mask
                 # Emit signal to update canvas on main thread
-                self._mask_loaded.emit(slice_idx)
+                if masks is self.masks:
+                    self._mask_loaded.emit(slice_idx)
             except Exception as e:
                 print(f"[MaskLoad] Error loading mask {slice_idx}: {e}")
             finally:
                 with self._mask_preload_lock:
-                    self._mask_preload_pending.discard(slice_idx)
+                    pending.discard(slice_idx)
 
         self._mask_preload_executor.submit(load_and_update)
 
     def _on_mask_loaded(self, slice_idx: int):
         """Called on main thread when async mask load completes."""
         # Only update if still on this slice
-        if self.current_slice_index == slice_idx and slice_idx in self.masks:
+        if self._result_mask is None and self.current_slice_index == slice_idx and slice_idx in self.masks:
             mask = self.masks[slice_idx]
             if mask is not None:
                 # Replace any memmap placeholder with the loaded mask
@@ -2448,6 +2659,19 @@ class InteractiveTrainingPage(QWidget):
 
         idx = self.current_slice_index
 
+        if self._result_mask is not None:
+            if self._result_baseline is None or self.canvas.mask is None:
+                self.status_label.setText('Load a result slice before editing it.')
+                return False
+            try:
+                self._result_mask.save_plane(self.annotation_view, idx, self._result_baseline, self.canvas.mask)
+            except (OSError, ValueError) as exc:
+                self.status_label.setText(f'Could not save edits: {exc}')
+                return False
+            self._result_baseline = self.canvas.mask.copy()
+            self._mask_dirty = False
+            return True
+
         # In Zarr mode, we always have a valid mask (even if image is not in memory)
         if self.use_zarr:
             if self.canvas.mask is not None:
@@ -2468,7 +2692,7 @@ class InteractiveTrainingPage(QWidget):
         # Clear dirty flag after save
         self._mask_dirty = False
 
-    def load_current_slice(self):
+    def load_current_slice(self, result_plane=None):
         """Load the current slice to canvas.
 
         NON-BLOCKING: Only loads viewport tiles, masks load async.
@@ -2477,6 +2701,8 @@ class InteractiveTrainingPage(QWidget):
 
         # Reset dirty flag for new slice (will be set by on_edit_made if user paints)
         self._mask_dirty = False
+        self._suggested_crop = None
+        self.save_crop_next_btn.setVisible(False)
 
         # Clear paint bounds when loading new slice
         self.canvas.clear_paint_bounds()
@@ -2487,7 +2713,20 @@ class InteractiveTrainingPage(QWidget):
             self.canvas.set_zarr_source(self.zarr_source, idx)
 
             # Check if mask is already loaded
-            if idx in self.masks and self.masks[idx] is not None:
+            if self._result_mask is not None:
+                self.undo_stack.clear()
+                self._result_baseline = None
+                self.canvas.set_suggestion(None)
+                try:
+                    plane = self._result_mask.plane(self.annotation_view, idx) if result_plane is None else result_plane
+                    if plane.shape != self._max_image_size:
+                        raise ValueError('Result plane does not match this annotation view.')
+                    self._result_baseline = plane.copy()
+                    self.canvas.set_mask(plane)
+                except (OSError, ValueError) as exc:
+                    self.canvas.set_mask(None)
+                    self.status_label.setText(str(exc))
+            elif idx in self.masks and self.masks[idx] is not None:
                 # Mask ready - use it immediately
                 self.canvas.set_mask(self.masks[idx])
             else:
@@ -2565,7 +2804,7 @@ class InteractiveTrainingPage(QWidget):
 
         # Update mask reference - canvas modifies mask in place, but ensure
         # our reference is current
-        if self.canvas.mask is not None:
+        if self.canvas.mask is not None and self._result_mask is None:
             self.masks[idx] = self.canvas.mask
 
         self.edit_count += 1
@@ -2594,7 +2833,7 @@ class InteractiveTrainingPage(QWidget):
         idx = self.current_slice_index
 
         # Check we have mask loaded
-        if idx not in self.masks:
+        if self._result_mask is None and idx not in self.masks:
             self.status_label.setText("No mask loaded")
             self.canvas.clear_paint_bounds()  # Clear crop box for feedback
             return
@@ -2621,13 +2860,25 @@ class InteractiveTrainingPage(QWidget):
             image = self.images[idx]
             img_crop = image[crop_y:crop_y+crop_h, crop_x:crop_x+crop_w].copy()
 
-        mask_after = self.masks.get(idx)
+        mask_after = self.canvas.mask if self._result_mask is not None else self.masks.get(idx)
+        suggested = self._suggested_crop == (self._view_generation, idx, bounds)
         if mask_after is None:
-            # No mask for this slice - need to create an empty one or inform user
-            self.status_label.setText("No annotations on this slice - draw something first")
-            self.canvas.clear_paint_bounds()
-            return
-        mask_after_crop = mask_after[crop_y:crop_y+crop_h, crop_x:crop_x+crop_w].copy()
+            if not suggested:
+                self.status_label.setText("No annotations on this slice - draw something first")
+                self.canvas.clear_paint_bounds()
+                return
+            answer = QMessageBox.question(
+                self, 'Capture background', 'Capture the entire proposed crop as reviewed background?',
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+                QMessageBox.StandardButton.Cancel,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+            mask_after_crop = np.zeros(img_crop.shape, dtype=np.uint8)
+        else:
+            mask_after_crop = mask_after[crop_y:crop_y+crop_h, crop_x:crop_x+crop_w].copy()
+        if self.save_current_slice() is False:
+            return False
 
         # Normalize image to uint8 for saving
         img_min, img_max = img_crop.min(), img_crop.max()
@@ -2640,6 +2891,8 @@ class InteractiveTrainingPage(QWidget):
         import time
         timestamp = int(time.time() * 1000) % 100000
         crop_id = f"slice{idx:04d}_cap{timestamp}"
+        if self.annotation_view != 'xy':
+            crop_id = f"{self.annotation_view}_{crop_id}"
 
         # Save to training folders
         try:
@@ -2648,6 +2901,9 @@ class InteractiveTrainingPage(QWidget):
 
             Image.fromarray(img_crop_uint8).save(img_path, compression='tiff_lzw')
             Image.fromarray(mask_after_crop).save(mask_path, compression='tiff_lzw')
+            if suggested:
+                self._suggested_crop = None
+                self.save_crop_next_btn.setVisible(False)
 
             # Also save 2.5D version if directories exist
             saved_25d = False
@@ -2695,6 +2951,7 @@ class InteractiveTrainingPage(QWidget):
 
             # Clear paint bounds so user can start fresh
             self.canvas.clear_paint_bounds()
+            return True
 
         except Exception as e:
             self.status_label.setText(f"Failed to save crop: {e}")
@@ -2714,7 +2971,8 @@ class InteractiveTrainingPage(QWidget):
         if idx == self.current_slice_index and self.canvas.mask is not None:
             self.canvas.mask[y1:y2, x1:x2] = region
             # Also update our masks dict reference
-            self.masks[idx] = self.canvas.mask
+            if self._result_mask is None:
+                self.masks[idx] = self.canvas.mask
             self.canvas._cache_valid = False
             # Clear suggestion labels cache so hover detection uses updated mask
             self.canvas._labeled_suggestion = None
@@ -2822,6 +3080,14 @@ class InteractiveTrainingPage(QWidget):
             # Subproject
             "active_subproject": self._active_subproject or "",
         }
+        if self.view_combo.count() > 1:
+            self._annotation_slices[self.annotation_view] = self.current_slice_index
+            config.update(
+                raw_images_dir='raw_data.zarr', annotation_view=self.annotation_view,
+                annotation_slices=self._annotation_slices,
+                current_slice_index=self._annotation_slices.get('xy', 0),
+                total_images=self.config.get('total_images', len(self.image_files)),
+            )
         return config
 
     def _save_project_config(self):
@@ -3187,7 +3453,8 @@ class InteractiveTrainingPage(QWidget):
         worker.stop()
         # Never terminate() a CUDA thread — wait for the batch to finish naturally.
         if not worker.wait(30000):
-            print("[Training] Worker still running after 30s, continuing anyway")
+            self.status_label.setText("Stopping training and saving completed updates…")
+            return True
 
         if hasattr(self, 'train_btn'):
             self.train_btn.setText("Start Training")
@@ -3205,6 +3472,10 @@ class InteractiveTrainingPage(QWidget):
         self._free_device_memory()
 
         self.training_stopped.emit()
+        if worker.checkpoint_saved:
+            self.status_label.setText(f"Checkpoint saved: {Path(worker.config['checkpoint_path']).name}")
+        else:
+            self.status_label.setText("Stopped before any training updates were saved.")
 
         # Refresh the prediction with the latest checkpoint.
         if request_prediction and self.show_predictions:
@@ -3331,6 +3602,9 @@ class InteractiveTrainingPage(QWidget):
             self.status_label.setText(f"Epoch {epoch}: {pct}% ({batch}/{total_batches})")
 
     def _on_training_finished(self, success, result):
+        worker = self.sender()
+        if worker is not self.train_worker:
+            return
         self.train_btn.setText("Start Training")
         self.train_progress.setVisible(False)
         self.arch_combo.setEnabled(True)  # Re-enable architecture selection
@@ -3352,7 +3626,7 @@ class InteractiveTrainingPage(QWidget):
             self._request_viewport_prediction(immediate=True)
 
         if success:
-            self.status_label.setText("Training complete!")
+            self.status_label.setText(f"Checkpoint saved: {Path(result).name}")
             self.training_complete.emit(result)
         else:
             self.status_label.setText(f"Training failed: {result}")
