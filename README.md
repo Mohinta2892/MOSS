@@ -2,8 +2,7 @@
 
 A PyQt6-based interactive segmentation tool with U-Net training, prediction, and mask editing capabilities. MOSS provides an intuitive interface for training deep learning models on microscopy images through direct annotation and real-time feedback.
 
-This is the actively maintained MOSS repository: https://github.com/StructuralNeurobiologyLab/MOSS
-It supersedes the original *MOSS-lite* prototype; all ongoing work lands here.
+This fork adds active learning, multi-view mask editing and neuropil workflows to [upstream MOSS](https://github.com/StructuralNeurobiologyLab/MOSS).
 
 ## Features
 
@@ -43,6 +42,13 @@ MOSS reads both image stacks and chunked volumes:
 For large datasets, convert a TIFF stack to a pyramidal OME-Zarr from the home screen via **Generate Pyramids**. This writes a multi-level (4-level) OME-Zarr store; subsequent loads use the downsampled levels when zoomed out. Volumes without a pyramid structure still load via a zarr fallback path.
 
 ## Installation
+
+To install this fork, start with Python 3.11 or newer and check out the `dev` branch. Run the installation commands below from the checkout.
+
+```bash
+git clone --branch dev https://github.com/Mohinta2892/MOSS.git
+cd MOSS
+```
 
 ### Recommended: let an AI coding agent set it up
 
@@ -155,6 +161,8 @@ Or run as a Python module:
 python -m segmentation_suite
 ```
 
+For neuropil annotation, use the [desktop workflow](examples/neuropil/README.md) or the [browser trial](examples/neuropil_web/README.md). The desktop MOSS workflow supports whole-volume mask prediction. The separate LSD preview works slice by slice. Its whole-volume instance segmentation runner requires the `em_pipeline.strategies` and `em_pipeline.data.volume` modules, which are absent from this distribution.
+
 ### Try it on real data (no annotation needed)
 
 To verify a complete pipeline end to end in a few minutes, use the worked example
@@ -211,7 +219,7 @@ Notes:
 
 ## Requirements
 
-- Python 3.9+
+- Python 3.11+
 - PyQt6 6.4–6.7 (`< 6.8`; newer wheels have a Windows load bug and aren't lockable cross-platform)
 - PyTorch 2.0+
 - CUDA (optional, for GPU acceleration)

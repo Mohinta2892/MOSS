@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=61.0", "wheel"]
+requires = ["setuptools>=77.0.3", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -8,14 +8,12 @@ version = "1.1.0"
 description = "MOSS - Microscopy Oriented Segmentation with Supervision. Interactive segmentation tool with U-Net training and prediction."
 readme = "README.md"
 license = "MIT"
-requires-python = ">=3.9"
+requires-python = ">=3.11"
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Science/Research",
     "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.9",
-    "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Topic :: Scientific/Engineering :: Image Processing",
@@ -53,8 +51,12 @@ dev = ["pytest>=7.0"]
 moss = "segmentation_suite.launcher:main"
 
 [project.urls]
-Homepage = "https://github.com/StructuralNeurobiologyLab/MOSS"
+Homepage = "https://github.com/Mohinta2892/MOSS"
 
 [tool.setuptools.packages.find]
 where = ["."]
-include = ["segmentation_suite*"]
+include = ["segmentation_suite*", "pretrained_models"]
+
+[tool.setuptools.package-data]
+segmentation_suite = ["resources/*.png", "resources/loading.gif", "network/relay_config.example.txt"]
+pretrained_models = ["lsd_mtlsd_checkpoint.pth"]

@@ -5,6 +5,7 @@ Combined Segmentation page - offers both MOSS (recommended) and LSD 2D options.
 
 import os
 import psutil
+from importlib.util import find_spec
 from pathlib import Path
 from typing import Optional
 from PyQt6.QtWidgets import (
@@ -265,7 +266,7 @@ class SegmentationTrainWorker(QThread):
             self.log.emit(f"Training on {len(dataset)} samples")
             dataloader = DataLoader(dataset, batch_size=self.batch_size, shuffle=True)
 
-            from moss_full.models.architectures.unet_affinities import UNetAffinities
+            from ..models.architectures.unet_affinities import UNetAffinities
             model = UNetAffinities(n_channels=1, n_classes=2)
             model = model.to(self.device)
 
@@ -683,9 +684,13 @@ class SegmentationCombinedPage(QWidget):
         self.method_group.addButton(self.lsd_radio, 1)
         method_layout.addWidget(self.lsd_radio)
 
+        self._has_lsd_volume_backend = all(find_spec(name) is not None for name in (
+            "segmentation_suite.em_pipeline.strategies", "segmentation_suite.em_pipeline.data.volume",
+        ))
         lsd_desc = QLabel(
-            "   Uses Local Shape Descriptors for 3D neuron segmentation.\n"
-            "   Best for: Neuron instance segmentation in large EM volumes."
+            "   Uses Local Shape Descriptors for 3D neuron segmentation."
+            if self._has_lsd_volume_backend else
+            "   Preview boundaries on individual slices. Whole-volume LSD requires the optional EM pipeline backend."
         )
         lsd_desc.setStyleSheet("color: #888888; margin-left: 20px;")
         method_layout.addWidget(lsd_desc)
@@ -1142,6 +1147,7 @@ class SegmentationCombinedPage(QWidget):
 
     def _on_method_changed(self, button):
         """Handle method selection change."""
+        self.run_btn.setVisible(button == self.moss_radio or self._has_lsd_volume_backend)
         if button == self.moss_radio:
             self.options_stack.setCurrentIndex(0)
         else:
